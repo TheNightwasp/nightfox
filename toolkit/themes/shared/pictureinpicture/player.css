@@ -173,19 +173,72 @@ browser {
     border-right-width: 2px;
   }
 
+  /* The visible button, below or above the other controls in the corner. */
+  &::after {
+    content: "";
+    position: absolute;
+    width: var(--player-control-item-height);
+    height: var(--player-control-item-height);
+    border-radius: var(--border-radius-medium);
+    background: rgba(255, 255, 255, 0.8) center / 75% no-repeat;
+    opacity: 0;
+    transition: opacity 160ms linear;
+    -moz-window-dragging: no-drag;
+  }
+
+  &[data-corner^="top"]::after {
+    top: calc(16px + var(--player-control-item-height));
+  }
+
+  &[data-corner^="bottom"]::after {
+    bottom: calc(10px + var(--controls-bottom-distance) + var(--controls-bottom-upper-height) + var(--player-control-item-height));
+
+    @media (height <= 260px) {
+      display: none;
+    }
+  }
+
+  &[data-corner$="left"]::after {
+    left: 10px;
+  }
+
+  &[data-corner$="right"]::after {
+    right: 10px;
+  }
+
+  &[data-corner="top-left"]::after {
+    background-image: url("chrome://global/skin/media/picture-in-picture-rotate-top-left.svg");
+  }
+
+  &[data-corner="top-right"]::after {
+    background-image: url("chrome://global/skin/media/picture-in-picture-rotate-top-right.svg");
+  }
+
+  &[data-corner="bottom-left"]::after {
+    background-image: url("chrome://global/skin/media/picture-in-picture-rotate-bottom-left.svg");
+  }
+
+  &[data-corner="bottom-right"]::after {
+    background-image: url("chrome://global/skin/media/picture-in-picture-rotate-bottom-right.svg");
+  }
+
   body:not(:fullscreen) #controls:hover &::before,
-  #controls:is([showing], [keying]) &::before {
+  body:not(:fullscreen) #controls:hover &::after,
+  #controls:is([showing], [keying]) &::before,
+  #controls:is([showing], [keying]) &::after {
     opacity: 0.8;
   }
 
-  #controls &:hover::before {
+  #controls &:hover::before,
+  #controls &:hover::after {
     opacity: 1;
   }
 
   body:fullscreen #controls:not([showing], [keying], [donthide]) & {
     cursor: none;
 
-    &::before {
+    &::before,
+    &::after {
       opacity: 0;
     }
   }
