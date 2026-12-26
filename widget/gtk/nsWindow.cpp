@@ -2595,7 +2595,10 @@ void nsWindow::OnMotionNotifyEvent(GdkEventMotion* aEvent) {
 
   mWidgetCursorLocked = false;
   const auto refPoint = GetRefPoint(this, aEvent);
-  if (auto edge = CheckResizerEdge(refPoint)) {
+  // A drag that started inside the window (e.g. rotating the PiP video) must
+  // keep getting events when it crosses the resize region or leaves the window.
+  const bool isDragging = aEvent->state & GDK_BUTTON1_MASK;
+  if (auto edge = isDragging ? Nothing() : CheckResizerEdge(refPoint)) {
     nsCursor cursor = eCursor_none;
     switch (*edge) {
       case GDK_WINDOW_EDGE_SOUTH:

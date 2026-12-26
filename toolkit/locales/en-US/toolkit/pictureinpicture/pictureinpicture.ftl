@@ -101,6 +101,12 @@ pictureinpicture-playback-rate-value = { NUMBER($rate) }×
 #   $rate (number) - The preset's playback rate, e.g. 1.5.
 pictureinpicture-playback-rate-preset = { NUMBER($rate, minimumFractionDigits: 1) }×
 
+# Readout of the current rotation of the video, shown while the user rotates it.
+# Variables:
+#   $angle (number) - The rotation in whole degrees, from -179 to 180. Positive
+#   angles are clockwise.
+pictureinpicture-rotation-angle = { NUMBER($angle) }°
+
 pictureinpicture-font-size-group =
   .label = Font size
 

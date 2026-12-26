@@ -1398,10 +1398,10 @@ export var PictureInPicture = {
       top *= requestingCssToDesktopScale;
     } else {
       // requestingWin is a PiP player, conserve its dimensions in this case
-      left = requestingWin.screenX * requestingCssToDesktopScale;
-      top = requestingWin.screenY * requestingCssToDesktopScale;
-      width = requestingWin.outerWidth;
-      height = requestingWin.outerHeight;
+      // (ignoring any rotation, which resizeToVideo applies again).
+      ({ left, top, width, height } = requestingWin.getUnrotatedRect());
+      left *= requestingCssToDesktopScale;
+      top *= requestingCssToDesktopScale;
     }
 
     // Check that previous location and size were loaded.
@@ -1915,10 +1915,11 @@ export var PictureInPicture = {
     // to a screen, and we won't have a target screen to restore).
     let cssToDesktopScale = win.devicePixelRatio / win.desktopToDeviceScale;
 
-    let left = win.screenX * cssToDesktopScale;
-    let top = win.screenY * cssToDesktopScale;
-    let width = win.outerWidth;
-    let height = win.outerHeight;
+    // A rotated video needs a larger window than an upright one. New windows
+    // always open upright, so save the upright size.
+    let { left, top, width, height } = win.getUnrotatedRect();
+    left *= cssToDesktopScale;
+    top *= cssToDesktopScale;
 
     xulStore.setValue(PLAYER_URI, "picture-in-picture", "left", left);
     xulStore.setValue(PLAYER_URI, "picture-in-picture", "top", top);

@@ -45,6 +45,13 @@
       <xul:browser type="content" primary="true" remote="true" remoteType="web" id="browser" tabindex="-1" messagemanagergroup="pip-player"></xul:browser>
     </div>
     <div id="controls" dir="ltr">
+      <div id="rotate-handles" hidden="true" aria-hidden="true">
+        <div class="rotate-handle" data-corner="top-left"></div>
+        <div class="rotate-handle" data-corner="top-right"></div>
+        <div class="rotate-handle" data-corner="bottom-left"></div>
+        <div class="rotate-handle" data-corner="bottom-right"></div>
+      </div>
+      <div id="rotation-angle" role="status" hidden="true"></div>
 #ifdef XP_MACOSX
       <button id="close"
       class="control-item control-button tooltip-under-controls" data-l10n-attrs="tooltip"

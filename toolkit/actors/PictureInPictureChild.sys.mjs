@@ -2393,6 +2393,10 @@ export class PictureInPictureChild extends JSWindowActorChild {
         this.videoWrapper.setVolume(video, volume);
         break;
       }
+      case "PictureInPicture:SetRotation": {
+        this.setRotation(message.data);
+        break;
+      }
       case "PictureInPicture:SetPlaybackRate": {
         const { playbackRate } = message.data;
         let video = this.getWeakVideo();
@@ -2760,6 +2764,51 @@ export class PictureInPictureChild extends JSWindowActorChild {
       shadowRoot.firstChild.setAttribute("flipped", true);
       playerVideo.style.transform = "scaleX(-1)";
     }
+  }
+
+  /**
+   * Rotates the player video, and sizes it to be as large as fits in the
+   * window. Text tracks are not affected, and stay upright.
+   *
+   * @param {object} data
+   * @param {number} data.rotation
+   *   The clockwise rotation in degrees.
+   * @param {number} data.aspectRatio
+   *   The width of the unrotated video divided by its height.
+   */
+  setRotation({ rotation, aspectRatio }) {
+    let playerVideo = this.document.getElementById("playervideo");
+    if (!playerVideo) {
+      return;
+    }
+
+    let { style } = playerVideo;
+    if (!rotation) {
+      style.rotate = "";
+      style.position = "";
+      style.inset = "";
+      style.margin = "";
+      style.width = "100vw";
+      style.height = "100vh";
+      return;
+    }
+
+    let radians = (rotation * Math.PI) / 180;
+    let cos = Math.abs(Math.cos(radians));
+    let sin = Math.abs(Math.sin(radians));
+    // The size of the box around the rotated video, for a video of width 1.
+    let boundsWidth = cos + sin / aspectRatio;
+    let boundsHeight = sin + cos / aspectRatio;
+    // Viewport units keep this up to date when the window is resized.
+    let width = `min(100vw / ${boundsWidth}, 100vh / ${boundsHeight})`;
+    style.position = "absolute";
+    style.inset = `calc(50vh - ${width} / ${2 * aspectRatio}) auto auto calc(50vw - ${width} / 2)`;
+    style.margin = "0";
+    style.width = width;
+    style.height = `calc(${width} / ${aspectRatio})`;
+    // This leaves `transform` alone, which stylePlayerVideo uses for mirroring.
+    style.rotate = `${rotation}deg`;
+    this.document.body.style.backgroundColor = "#000";
   }
 
   play() {

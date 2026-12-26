@@ -29,6 +29,8 @@ const IMPROVED_CONTROLS_ENABLED_PREF =
   "media.videocontrols.picture-in-picture.improved-video-controls.enabled";
 const PLAYBACK_SPEED_ENABLED_PREF =
   "media.videocontrols.picture-in-picture.playback-speed.enabled";
+const ROTATION_ENABLED_PREF =
+  "media.videocontrols.picture-in-picture.rotation.enabled";
 const SEETHROUGH_MODE_ENABLED_PREF =
   "media.videocontrols.picture-in-picture.seethrough-mode.enabled";
 
@@ -59,6 +61,16 @@ const DONTHIDE_ATTRIBUTE = "donthide";
 // Time to fade the Picture-in-Picture video controls after first opening.
 const CONTROLS_FADE_TIMEOUT_MS = 3000;
 const RESIZE_DEBOUNCE_RATE_MS = 500;
+
+// Holding Shift while rotating snaps to multiples of this angle, in degrees.
+const ROTATION_SNAP_DEG = 15;
+// Without Shift, rotation still sticks to upright and sideways when this close.
+const ROTATION_MAGNET_DEG = 2;
+// Size of the corner areas that rotate the video, in CSS pixels. This leaves
+// room to grab them next to the buttons in the corners.
+const ROTATE_HANDLE_SIZE = 60;
+// How long the angle stays on screen after rotating with the keyboard.
+const ROTATION_ANGLE_TIMEOUT_MS = 1000;
 
 /**
 Quadrants!
@@ -130,6 +142,14 @@ function resizeToVideo(rect) {
  */
 function getDeferredResize() {
   return Player.deferredResize;
+}
+
+/**
+ * Returns an object containing the `left`, `top`, `width`, and `height` that
+ * the PiP window would have if the video was not rotated.
+ */
+function getUnrotatedRect() {
+  return Player.getUnrotatedRect();
 }
 
 function enableSubtitlesButton() {
@@ -217,6 +237,30 @@ let Player = {
    * use this to correctly position the window when exiting fullscreen
    */
   deferredResize: null,
+
+  /**
+   * Clockwise rotation of the video in degrees, from -179.9 to 180.
+   */
+  rotation: 0,
+
+  /**
+   * The size the window would have without rotation, or null if the video has
+   * not been rotated. Rotating back to upright restores this size.
+   */
+  unrotatedSize: null,
+
+  /**
+   * The outer window size last requested to fit the rotated video. Used to
+   * tell our own resizes apart from the user's.
+   */
+  rotatedWindowSize: null,
+
+  /**
+   * State of the rotate gesture in progress, or null.
+   */
+  rotationDrag: null,
+
+  rotationAngleTimeout: null,
 
   /**
    * Set a shortcut that can be used for unpiping without pausing
@@ -385,10 +429,15 @@ let Player = {
       controlsBottomGradient.hidden = false;
     }
 
+    if (this.rotationEnabled) {
+      this.setupRotateHandles();
+    }
+
     this.alignEndControlsButtonTooltips();
 
     this.resizeDebouncer = new DeferredTask(() => {
       this.alignEndControlsButtonTooltips();
+      this.updateUnrotatedSize();
       this.recordEvent("resize", {
         width: window.outerWidth,
         height: window.outerHeight,
@@ -506,7 +555,9 @@ let Player = {
 
           event.preventDefault();
 
-          if (!this.settingsPanel.classList.contains("hide")) {
+          if (this.rotationDrag) {
+            this.endRotationDrag({ cancel: true });
+          } else if (!this.settingsPanel.classList.contains("hide")) {
             // If the subtitles settings panel is open, let the ESC key close it
             this.toggleSubtitlesSettingsPanel({ forceHide: true });
             if (isSettingsPanelInFocus) {
@@ -534,6 +585,8 @@ let Player = {
         ) {
           // Same playback speed shortcuts as the YouTube player.
           this.cyclePlaybackRate(event.key == ">" ? 1 : -1);
+        } else if (this.handleRotationKey(event)) {
+          event.preventDefault();
         } else if (
           Services.prefs.getBoolPref(KEYBOARD_CONTROLS_ENABLED_PREF, false) &&
           (event.key != " " || !event.target.closest(".control-button, .panel"))
@@ -1047,12 +1100,7 @@ let Player = {
     if (this.isFullscreen) {
       document.exitFullscreen();
     } else {
-      this.deferredResize = {
-        left: window.screenX,
-        top: window.screenY,
-        width: window.outerWidth,
-        height: window.outerHeight,
-      };
+      this.deferredResize = this.getUnrotatedRect();
       document.body.requestFullscreen();
     }
   },
@@ -1076,11 +1124,400 @@ let Player = {
       // We store the size and position because resizing the PiP window
       // while fullscreened will cause issues
       this.deferredResize = rect;
+      if (this.rotation) {
+        this.unrotatedSize = { width: rect.width, height: rect.height };
+        this.applyRotation();
+      }
+    } else if (this.rotation) {
+      this.unrotatedSize = { width: rect.width, height: rect.height };
+      this.applyRotation();
+      this.fitWindowToRotatedVideo(rect);
     } else {
+      this.unrotatedSize = null;
       let { left, top, width, height } = rect;
       window.resizeTo(width, height);
       window.moveTo(left, top);
     }
+  },
+
+  get rotationEnabled() {
+    return Services.prefs.getBoolPref(ROTATION_ENABLED_PREF, false);
+  },
+
+  setupRotateHandles() {
+    this.rotateHandles.hidden = false;
+    this.controls.classList.add("rotation-enabled");
+    this.layoutRotateHandles();
+
+    this.rotateHandles.addEventListener("pointerdown", event => {
+      this.startRotationDrag(event);
+    });
+    this.rotateHandles.addEventListener("pointermove", event => {
+      this.updateRotationDrag(event);
+    });
+    for (let type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      this.rotateHandles.addEventListener(type, event => {
+        if (event.pointerId === this.rotationDrag?.pointerId) {
+          this.endRotationDrag();
+        }
+      });
+    }
+    this.rotateHandles.addEventListener("dblclick", () => {
+      this.rotateTo(0);
+    });
+  },
+
+  /**
+   * Computes the size of the box that encloses a rotated rectangle.
+   *
+   * @param {{ width: number, height: number }} size
+   *   The size of the rectangle before rotating it.
+   * @param {number} rotation
+   *   The rotation in degrees.
+   * @returns {{ width: number, height: number }}
+   */
+  getRotatedBounds({ width, height }, rotation) {
+    let radians = (rotation * Math.PI) / 180;
+    let cos = Math.abs(Math.cos(radians));
+    let sin = Math.abs(Math.sin(radians));
+    return {
+      width: width * cos + height * sin,
+      height: width * sin + height * cos,
+    };
+  },
+
+  /**
+   * Computes the largest size at which the video fits in the window with the
+   * current rotation.
+   *
+   * @returns {{ width: number, height: number }}
+   */
+  getFittedVideoSize() {
+    let { width, height } = this.unrotatedSize;
+    let bounds = this.getRotatedBounds(this.unrotatedSize, this.rotation);
+    let scale = Math.min(
+      window.innerWidth / bounds.width,
+      window.innerHeight / bounds.height
+    );
+    return { width: width * scale, height: height * scale };
+  },
+
+  getUnrotatedRect() {
+    let { screenX, screenY, outerWidth, outerHeight } = window;
+    let { width, height } = this.unrotatedSize ?? {
+      width: outerWidth,
+      height: outerHeight,
+    };
+    return {
+      left: screenX + (outerWidth - width) / 2,
+      top: screenY + (outerHeight - height) / 2,
+      width,
+      height,
+    };
+  },
+
+  /**
+   * Called when the window size has settled. If the user resized the window
+   * while the video is rotated, remember the new size of the video.
+   *
+   * Windows resize asynchronously, so the size from before a rotation is only
+   * forgotten here, and not as soon as the video is upright again. Otherwise,
+   * rotating again right away would start from an outdated window size.
+   */
+  updateUnrotatedSize() {
+    if (!this.unrotatedSize || this.rotationDrag || this.isFullscreen) {
+      return;
+    }
+    if (!this.rotation) {
+      this.unrotatedSize = null;
+      this.rotatedWindowSize = null;
+      return;
+    }
+    let { width, height } = this.rotatedWindowSize;
+    if (
+      Math.abs(window.outerWidth - width) > 2 ||
+      Math.abs(window.outerHeight - height) > 2
+    ) {
+      this.unrotatedSize = this.getFittedVideoSize();
+      this.rotatedWindowSize = {
+        width: window.outerWidth,
+        height: window.outerHeight,
+      };
+    }
+  },
+
+  /**
+   * Changes the rotation of the video without changing the window.
+   *
+   * @param {number} rotation
+   *   The new rotation in degrees. Any finite value is accepted.
+   */
+  setRotation(rotation) {
+    if (!this.unrotatedSize) {
+      let { width, height } = this.isFullscreen
+        ? this.deferredResize
+        : { width: window.outerWidth, height: window.outerHeight };
+      this.unrotatedSize = { width, height };
+    }
+
+    // Normalize to (-180, 180], with a precision of a tenth of a degree. Do that
+    // in tenths, to not accumulate floating point errors.
+    let tenths = Math.round(rotation * 10);
+    this.rotation = (1800 - ((((1800 - tenths) % 3600) + 3600) % 3600)) / 10;
+
+    document.l10n.setAttributes(
+      this.rotationAngle,
+      "pictureinpicture-rotation-angle",
+      { angle: Math.round(this.rotation) }
+    );
+    this.applyRotation();
+  },
+
+  /**
+   * Tells the content process to draw the video with the current rotation.
+   * The video itself has to be rotated there: WebRender can't rotate the
+   * <browser>, because the content in it is cached as unrotated tiles.
+   */
+  applyRotation() {
+    let { width, height } = this.unrotatedSize;
+    this.actor.sendAsyncMessage("PictureInPicture:SetRotation", {
+      rotation: this.rotation,
+      aspectRatio: width / height,
+    });
+    this.layoutRotateHandles();
+  },
+
+  /**
+   * Rotates the video and resizes the window to fit it.
+   *
+   * @param {number} rotation
+   *   The new rotation in degrees.
+   */
+  rotateTo(rotation) {
+    if (!rotation && !this.rotation) {
+      return;
+    }
+    let rect = this.getUnrotatedRect();
+    this.setRotation(rotation);
+    this.finishRotation(rect);
+  },
+
+  /**
+   * Fits the window to the video after its rotation changed.
+   *
+   * @param {object} rect
+   *   The `left`, `top`, `width` and `height` of the window without rotation.
+   */
+  finishRotation(rect) {
+    if (!this.isFullscreen) {
+      this.fitWindowToRotatedVideo(rect);
+    }
+    this.layoutRotateHandles();
+  },
+
+  /**
+   * Resizes the window to enclose the rotated video, keeping its center in
+   * place where the screen has room for that.
+   *
+   * @param {object} rect
+   *   The `left`, `top`, `width` and `height` of the window without rotation.
+   */
+  fitWindowToRotatedVideo(rect) {
+    let { availLeft, availTop, availWidth, availHeight } = window.screen;
+    let bounds = this.getRotatedBounds(rect, this.rotation);
+    let scale = Math.min(
+      1,
+      availWidth / bounds.width,
+      availHeight / bounds.height
+    );
+    let width = Math.round(bounds.width * scale);
+    let height = Math.round(bounds.height * scale);
+    let left = rect.left + (rect.width - width) / 2;
+    let top = rect.top + (rect.height - height) / 2;
+    left = Math.min(Math.max(left, availLeft), availLeft + availWidth - width);
+    top = Math.min(Math.max(top, availTop), availTop + availHeight - height);
+
+    this.rotatedWindowSize = { width, height };
+    window.resizeTo(width, height);
+    window.moveTo(Math.round(left), Math.round(top));
+  },
+
+  /**
+   * Rotating leaves an empty triangle in each corner of the window. Grow the
+   * handles into those triangles, so that dragging there rotates the video.
+   */
+  layoutRotateHandles() {
+    if (this.rotationDrag) {
+      return;
+    }
+
+    let sizes = [null, null];
+    if (this.rotation) {
+      let size = this.getFittedVideoSize();
+      let radians = (this.rotation * Math.PI) / 180;
+      let cos = Math.abs(Math.cos(radians));
+      let sin = Math.abs(Math.sin(radians));
+      let bounds = this.getRotatedBounds(size, this.rotation);
+      let marginX = (window.innerWidth - bounds.width) / 2;
+      let marginY = (window.innerHeight - bounds.height) / 2;
+      sizes = [
+        [size.height * sin, size.height * cos],
+        [size.width * cos, size.width * sin],
+      ].map(([x, y]) => [marginX + x / 2, marginY + y / 2]);
+      // The triangles swap sides when the video leans the other way.
+      if (((this.rotation % 180) + 180) % 180 >= 90) {
+        sizes.reverse();
+      }
+    }
+
+    // Keep the center of small windows free, so that they can be moved.
+    let minWidth = Math.min(ROTATE_HANDLE_SIZE, window.innerWidth / 4);
+    let minHeight = Math.min(ROTATE_HANDLE_SIZE, window.innerHeight / 4);
+    for (let handle of this.rotateHandles.children) {
+      let isMainDiagonal = ["top-left", "bottom-right"].includes(
+        handle.dataset.corner
+      );
+      let handleSize = sizes[isMainDiagonal ? 0 : 1];
+      if (
+        !handleSize ||
+        handleSize[0] < minWidth ||
+        handleSize[1] < minHeight
+      ) {
+        handleSize = [minWidth, minHeight];
+      }
+      handle.style.width = `${handleSize[0]}px`;
+      handle.style.height = `${handleSize[1]}px`;
+    }
+  },
+
+  /**
+   * @param {PointerEvent} event
+   * @returns {number}
+   *   The direction from the center of the window to the pointer, in degrees.
+   */
+  getPointerAngle(event) {
+    let x = event.clientX - window.innerWidth / 2;
+    let y = event.clientY - window.innerHeight / 2;
+    return (Math.atan2(y, x) * 180) / Math.PI;
+  },
+
+  startRotationDrag(event) {
+    if (event.button !== 0 || this.rotationDrag) {
+      return;
+    }
+    event.preventDefault();
+    event.target.setPointerCapture(event.pointerId);
+
+    let rect = this.getUnrotatedRect();
+    this.rotationDrag = {
+      pointerId: event.pointerId,
+      handle: event.target,
+      pointerAngle: this.getPointerAngle(event),
+      startRotation: this.rotation,
+      moved: false,
+      rect,
+    };
+  },
+
+  updateRotationDrag(event) {
+    let drag = this.rotationDrag;
+    if (!drag || event.pointerId !== drag.pointerId) {
+      return;
+    }
+
+    let rotation =
+      drag.startRotation + this.getPointerAngle(event) - drag.pointerAngle;
+    let nearestRightAngle = Math.round(rotation / 90) * 90;
+    if (event.shiftKey) {
+      rotation = Math.round(rotation / ROTATION_SNAP_DEG) * ROTATION_SNAP_DEG;
+    } else if (Math.abs(rotation - nearestRightAngle) <= ROTATION_MAGNET_DEG) {
+      rotation = nearestRightAngle;
+    }
+
+    if (!drag.moved && rotation === drag.startRotation) {
+      return;
+    }
+    drag.moved = true;
+    this.setRotation(rotation);
+    this.showRotationAngle();
+  },
+
+  /**
+   * Ends the rotate gesture, and fits the window to the result.
+   *
+   * @param {object} [options]
+   * @param {boolean} [options.cancel]
+   *   True to go back to the rotation from before the gesture.
+   */
+  endRotationDrag({ cancel = false } = {}) {
+    let { pointerId, handle, startRotation, moved, rect } = this.rotationDrag;
+    this.rotationDrag = null;
+    if (handle.hasPointerCapture(pointerId)) {
+      handle.releasePointerCapture(pointerId);
+    }
+    if (!moved) {
+      return;
+    }
+    if (cancel) {
+      this.setRotation(startRotation);
+    }
+    this.finishRotation(rect);
+    this.showRotationAngle({ autoHide: true });
+  },
+
+  /**
+   * Shows the current rotation on top of the video.
+   *
+   * @param {object} [options]
+   * @param {boolean} [options.autoHide]
+   *   True to hide it again after ROTATION_ANGLE_TIMEOUT_MS milliseconds.
+   */
+  showRotationAngle({ autoHide = false } = {}) {
+    clearTimeout(this.rotationAngleTimeout);
+    this.rotationAngle.hidden = false;
+    if (autoHide) {
+      this.rotationAngleTimeout = setTimeout(() => {
+        this.rotationAngle.hidden = true;
+      }, ROTATION_ANGLE_TIMEOUT_MS);
+    }
+  },
+
+  /**
+   * Handles the keyboard shortcuts for rotating: [ and ] turn the video by 90
+   * degrees, and R turns it upright.
+   *
+   * @param {KeyboardEvent} event
+   * @returns {boolean} True if the event was one of the shortcuts.
+   */
+  handleRotationKey(event) {
+    if (
+      !this.rotationEnabled ||
+      !Services.prefs.getBoolPref(KEYBOARD_CONTROLS_ENABLED_PREF, false) ||
+      this.rotationDrag ||
+      event.ctrlKey ||
+      event.metaKey
+    ) {
+      return false;
+    }
+    switch (event.key) {
+      case "[":
+        this.rotateTo(this.rotation - 90);
+        break;
+      case "]":
+        this.rotateTo(this.rotation + 90);
+        break;
+      case "r":
+      case "R":
+        if (event.altKey) {
+          return false;
+        }
+        this.rotateTo(0);
+        break;
+      default:
+        return false;
+    }
+    this.showRotationAngle({ autoHide: true });
+    return true;
   },
 
   onKeyDown(event) {
@@ -1432,6 +1869,9 @@ let Player = {
    *  Event context data object
    */
   onResize() {
+    if (this.rotationEnabled) {
+      this.layoutRotateHandles();
+    }
     this.toggleSubtitlesSettingsPanel({ forceHide: true });
     this.togglePlaybackRatePanel({ forceHide: true });
     this.resizeDebouncer.disarm();
@@ -1484,6 +1924,16 @@ let Player = {
         "button.control-item, input.control-item"
       ),
     ].filter(control => !control.disabled && control.checkVisibility());
+  },
+
+  get rotateHandles() {
+    delete this.rotateHandles;
+    return (this.rotateHandles = document.getElementById("rotate-handles"));
+  },
+
+  get rotationAngle() {
+    delete this.rotationAngle;
+    return (this.rotationAngle = document.getElementById("rotation-angle"));
   },
 
   get scrubber() {
@@ -1744,6 +2194,14 @@ let Player = {
     // so that the controls don't get too crowded.
     const MIN_WIDTH = 120;
     const MIN_HEIGHT = 80;
+
+    if (this.rotationEnabled) {
+      // Rotating changes the aspect ratio of the window, so don't derive one
+      // minimum from the other. The locked aspect ratio takes care of that.
+      document.documentElement.style.minWidth = MIN_WIDTH + "px";
+      document.documentElement.style.minHeight = MIN_HEIGHT + "px";
+      return;
+    }
 
     let resultWidth = width;
     let resultHeight = height;
